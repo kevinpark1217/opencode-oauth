@@ -80,6 +80,13 @@ Set `model` to `"my-llm/<model ID>"` to make one your default. The plugin reads
 the `baseURL` as OpenCode does, filling `${NAME}` variables, and logs why when
 it can't.
 
+The plugin lists again after the provider is used, at most every 30 seconds,
+and, while its token is valid, retries a server it can't reach, so a model added
+on the server shows up and one loaded later gets its size. If the server stays
+down longer, or the token can't be renewed, the models show up after you use one
+the config lists, sign in again or restart OpenCode. A model the server drops
+stays until you sign in again or restart.
+
 Each plugin entry signs in to one provider, and replaces that provider's API key
 method with the sign-in.
 

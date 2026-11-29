@@ -1,5 +1,5 @@
 import { Effect, Schema } from "effect"
-import { getJSON } from "./fetch.js"
+import { explain, getJSON } from "./fetch.js"
 
 const SearxngResponse = Schema.Struct({ results: Schema.Array(Schema.Unknown) })
 
@@ -30,7 +30,8 @@ export function search(searchURL: string, query: string, accessToken: string) {
   const url = new URL(searchURL)
   url.searchParams.set("q", query)
   url.searchParams.set("format", "json")
-  return getJSON(url, accessToken, "search", searchTimeoutMs).pipe(
+  return getJSON(url, accessToken, searchTimeoutMs).pipe(
+    Effect.mapError((failure) => new Error(`search ${explain(failure)}`)),
     Effect.flatMap((body) =>
       Schema.decodeUnknownEffect(SearxngResponse)(body).pipe(
         Effect.mapError(() => new Error("search returned no usable results")),
