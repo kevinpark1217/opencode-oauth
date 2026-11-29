@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/kevinpark1217/opencode-oauth/compare/v0.6.0...v0.7.0) (2026-11-29)
+
+
+### Features
+
+* find the authorization server from the API's metadata (RFC 9728) ([#69](https://github.com/kevinpark1217/opencode-oauth/issues/69)) ([35f37f1](https://github.com/kevinpark1217/opencode-oauth/commit/35f37f177ae95cff95f5e5f63e1a3fb12e9479ce))
+
 ## [0.6.0](https://github.com/kevinpark1217/opencode-oauth/compare/v0.5.0...v0.6.0) (2026-11-24)
 
 
