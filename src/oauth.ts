@@ -175,44 +175,69 @@ function requestToken(
 }
 
 // OpenCode gives a renewal 30 seconds, but this one can take longer (metadata,
-// then the token request), and one OpenCode stops waiting for still runs: the
-// server may rotate the refresh token after OpenCode has given up. OpenCode's
-// next try carries the same refresh token, so this process keeps renewals keyed
-// by it, and a rotated result until its access token expires: the next try takes
-// that result rather than spending the old token again, which a server may
-// answer by revoking the active refresh token (RFC 9700 section 4.14.2).
-const refreshes = new Map<string, Promise<Credential.OAuth>>()
+// then the token request). One OpenCode stops waiting for still runs, and the
+// server may rotate the refresh token after OpenCode has given up, while
+// OpenCode's next try carries the old token. So this process keeps renewals
+// keyed by the token they spend until OpenCode has the result, and the next try
+// takes it rather than spending the old token again (RFC 6749 section 6), which
+// a server may answer by revoking the active refresh token (RFC 9700 section
+// 4.14.2). One OpenCode never asks about again, as after a sign-out, stays until
+// the process exits.
+const renewals = new Map<string, Promise<Credential.OAuth>>()
 
 function refreshToken(options: Options, servers: MetadataCache, current: Credential.OAuth) {
-  return Effect.tryPromise({
-    try: () => {
-      const pending = refreshes.get(current.refresh)
-      if (pending !== undefined) return pending
-      const next = Effect.runPromise(
-        Effect.gen(function* () {
-          const { server, issued, metadata } = yield* recorded(options, current)
-          const tokenEndpoint = "issuer" in server ? (yield* servers.get(server.issuer)).tokenEndpoint : server.tokenEndpoint
-          return yield* requestToken(
-            { clientID: options.clientID, resource: issued.resource },
-            tokenEndpoint,
-            { grant_type: "refresh_token", refresh_token: current.refresh },
-            metadata,
-            current.refresh,
-          )
+  return Effect.suspend(() => {
+    // The tokens this try's renewals spent.
+    const spent: string[] = []
+    return Effect.tryPromise({ try: () => renew(options, servers, current, spent), catch: toError }).pipe(
+      // OpenCode interrupts a try it stops waiting for, so this runs only once
+      // it has the result, and no renewal the try went through is needed again.
+      Effect.tap(() =>
+        Effect.sync(() => {
+          for (const token of spent) renewals.delete(token)
         }),
-      )
-      refreshes.set(current.refresh, next)
-      const forget = () => refreshes.delete(current.refresh)
-      next.then((credential) => {
-        if (credential.refresh === current.refresh) return forget()
-        // setTimeout fires at once past its 2^31-1 ms ceiling.
-        const keep = Math.min(Math.max(0, credential.expires - Date.now()), 2 ** 31 - 1)
-        setTimeout(forget, keep).unref()
-      }, forget)
-      return next
-    },
-    catch: toError,
+      ),
+    )
   })
+}
+
+async function renew(
+  options: Options,
+  servers: MetadataCache,
+  current: Credential.OAuth,
+  spent: string[],
+): Promise<Credential.OAuth> {
+  const kept = renewals.get(current.refresh)
+  const next = await (kept ?? request(options, servers, current))
+  if (next.refresh === current.refresh) return next
+  spent.push(current.refresh)
+  // A kept result's access token may have expired since; its refresh token is
+  // the one to renew with. The spent check stops a server that hands back old
+  // tokens from looping.
+  const again = kept !== undefined && next.expires <= Date.now() && !spent.includes(next.refresh)
+  return again ? renew(options, servers, next, spent) : next
+}
+
+function request(options: Options, servers: MetadataCache, current: Credential.OAuth): Promise<Credential.OAuth> {
+  const next = Effect.runPromise(
+    Effect.gen(function* () {
+      const { server, issued, metadata } = yield* recorded(options, current)
+      const tokenEndpoint = "issuer" in server ? (yield* servers.get(server.issuer)).tokenEndpoint : server.tokenEndpoint
+      return yield* requestToken(
+        { clientID: options.clientID, resource: issued.resource },
+        tokenEndpoint,
+        { grant_type: "refresh_token", refresh_token: current.refresh },
+        metadata,
+        current.refresh,
+      )
+    }),
+  )
+  renewals.set(current.refresh, next)
+  const forget = () => renewals.delete(current.refresh)
+  next.then((credential) => {
+    if (credential.refresh === current.refresh) forget()
+  }, forget)
+  return next
 }
 
 function authorize(

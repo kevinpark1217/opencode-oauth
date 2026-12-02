@@ -397,28 +397,67 @@ describe("refresh", () => {
     ])
   })
 
-  test("keeps a renewal OpenCode stopped waiting for, so its next try doesn't spend the token again", async () => {
-    let requests = 0
+  // A token endpoint that rotates each refresh token to `<token>+`, slowly for the first request. The first result's
+  // access token lasts `firstLasts` seconds, and the requests numbered in `failing` (from 1) fail.
+  function rotating({ firstLasts = 900, failing = [] as number[] } = {}) {
+    const sent: string[] = []
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
-      async fetch() {
-        requests++
-        await Bun.sleep(200)
-        return Response.json({ access_token: "new-access", refresh_token: "rotated", expires_in: 900, token_type: "Bearer" })
+      async fetch(request) {
+        const token = new URLSearchParams(await request.text()).get("refresh_token") ?? ""
+        sent.push(token)
+        const first = sent.length === 1
+        if (first) await Bun.sleep(100)
+        if (failing.includes(sent.length)) return Response.json({ error: "temporarily_unavailable" }, { status: 503 })
+        const expires_in = first ? firstLasts : 900
+        return Response.json({ access_token: `access-${sent.length}`, refresh_token: `${token}+`, expires_in, token_type: "Bearer" })
       },
     })
-    try {
-      const { method, current, credential } = refresher(optionsFor(`http://127.0.0.1:${server.port}/token`))
-      // OpenCode gives a renewal 30 seconds; this one, 50 ms.
-      const abandoned = method.refresh?.(current) ?? Effect.die("no refresh")
-      expect((await Effect.runPromiseExit(abandoned.pipe(Effect.timeout("50 millis"))))._tag).toBe("Failure")
-      expect((await credential()).refresh).toBe("rotated")
-      expect((await credential()).refresh).toBe("rotated")
-      expect(requests).toBe(1)
-    } finally {
-      server.stop(true)
-    }
+    return { url: `http://127.0.0.1:${server.port}/token`, sent, [Symbol.dispose]: () => server.stop(true) }
+  }
+
+  // OpenCode gives a renewal 30 seconds; these tests, 20 ms.
+  const abandon = (renewal: Effect.Effect<unknown, unknown>) =>
+    Effect.runPromiseExit(renewal.pipe(Effect.timeout("20 millis"))).then((exit) => expect(exit._tag).toBe("Failure"))
+
+  test("keeps a renewal OpenCode stopped waiting for, so its next try doesn't spend the token again", async () => {
+    using tokens = rotating()
+    const { method, current, credential } = refresher(optionsFor(tokens.url))
+    await abandon(method.refresh?.(current) ?? Effect.die("no refresh"))
+    expect((await credential()).refresh).toBe(`${current.refresh}+`)
+    expect(tokens.sent).toEqual([current.refresh])
+  })
+
+  test("renews from a kept renewal's own refresh token once its access token has expired", async () => {
+    using tokens = rotating({ firstLasts: 0.01 })
+    const { method, current, credential } = refresher(optionsFor(tokens.url))
+    await abandon(method.refresh?.(current) ?? Effect.die("no refresh"))
+    await Bun.sleep(250)
+    expect(await credential()).toMatchObject({ access: "access-2", refresh: `${current.refresh}++` })
+    expect(tokens.sent).toEqual([current.refresh, `${current.refresh}+`])
+    // OpenCode has the last token now, so neither renewal is kept: a new request shows it.
+    await Effect.runPromise(method.refresh?.(credentialWith(`${current.refresh}+`)) ?? Effect.die("no refresh"))
+    expect(tokens.sent).toEqual([current.refresh, `${current.refresh}+`, `${current.refresh}+`])
+  })
+
+  test("tries a failed renewal again from the kept renewal's token, never the spent one", async () => {
+    using tokens = rotating({ firstLasts: 0.01, failing: [2] })
+    const { method, current, credential, error } = refresher(optionsFor(tokens.url))
+    await abandon(method.refresh?.(current) ?? Effect.die("no refresh"))
+    await Bun.sleep(250)
+    expect(await error()).toContain("503")
+    expect((await credential()).refresh).toBe(`${current.refresh}++`)
+    expect(tokens.sent).toEqual([current.refresh, `${current.refresh}+`, `${current.refresh}+`])
+  })
+
+  test("forgets a renewal once OpenCode has it", async () => {
+    using tokens = rotating()
+    const { credential } = refresher(optionsFor(tokens.url))
+    await credential()
+    // OpenCode never sends the old token again; if it did, a new request would show nothing was kept.
+    await credential()
+    expect(tokens.sent).toHaveLength(2)
   })
 
   test("asks again when the server did not rotate the refresh token", async () => {
