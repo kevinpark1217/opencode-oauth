@@ -1,7 +1,7 @@
 import { type Plugin, Provider } from "@opencode/plugin/effect"
-import { Effect, Option, Queue, Schema, Stream } from "effect"
+import { Clock, Duration, Effect, FiberHandle, Option, Queue, Schedule, Schema, Stream } from "effect"
 import { readBaseURL } from "./baseurl.js"
-import { getJSON } from "./fetch.js"
+import { explain, type Failure, getJSON, transient } from "./fetch.js"
 
 const ModelList = Schema.Struct({ data: Schema.Array(Schema.Unknown) })
 const isModel = Schema.is(Schema.Struct({ id: Schema.NonEmptyString }))
@@ -18,13 +18,21 @@ const contextOf = (model: object) =>
   hasMaxModelLen(model) ? model.max_model_len : hasNCtx(model) ? model.meta.n_ctx : undefined
 
 const listTimeoutMs = 10_000
+// How often a listing after use or a retry may run, as OpenCode lists its local servers.
+const interval = Duration.seconds(30)
+// While the token the listing started with lasts.
+const retries = (expires: number) =>
+  Schedule.spaced(interval).pipe(Schedule.while(({ now, duration }) => now + Duration.toMillis(duration) < expires))
 
-function listModels(baseURL: string, accessToken: string) {
-  return getJSON(new URL(`${baseURL}/models`), accessToken, "/models", listTimeoutMs).pipe(
-    Effect.flatMap((body) =>
-      Schema.decodeUnknownEffect(ModelList)(body).pipe(Effect.mapError(() => new Error("/models returned no model list"))),
-    ),
-    Effect.map(({ data }) => {
+interface Listed {
+  readonly id: string
+  readonly context: number | undefined
+}
+
+function readModels(body: unknown) {
+  return Schema.decodeUnknownEffect(ModelList)(body).pipe(
+    Effect.mapError(() => new Error("/models returned no model list")),
+    Effect.map(({ data }): Listed[] => {
       const models = data.filter(isModel)
       const sizes = new Map(models.map((model) => [model.id, contextOf(model)]))
       return models.map((model) => ({
@@ -35,13 +43,15 @@ function listModels(baseURL: string, accessToken: string) {
   )
 }
 
-type Listed = Effect.Success<ReturnType<typeof listModels>>
-
 export function discoverModels(ctx: Plugin.Context, providerID: string) {
   return Effect.gen(function* () {
     // What was listed for one account at one baseURL; it shows only while both still apply.
-    let found: { readonly key: string; readonly baseURL: string; readonly entries: Listed } | undefined
+    let found: { readonly key: string; readonly baseURL: string; readonly entries: readonly Listed[] } | undefined
     let listedFor: string | undefined
+    let lastListed = Number.NEGATIVE_INFINITY
+    let lastFailure: string | undefined
+    // The one listing running or waiting.
+    const listing = yield* FiberHandle.make<void, never>()
 
     // OpenCode applies the config's providers after plugins' provider transforms, so models are added in the model
     // chain. A new model starts from OpenCode's model defaults. The config's model entries apply later in the same
@@ -64,46 +74,106 @@ export function discoverModels(ctx: Plugin.Context, providerID: string) {
       if (!baseURL) return undefined
       return { connection, baseURL, key: `${connection.id} ${"url" in baseURL ? baseURL.url : baseURL.problem}` }
     })
+    type Target = NonNullable<Effect.Success<typeof target>>
 
-    const list = (to: NonNullable<Effect.Success<typeof target>>) =>
+    // Logs a failure as it happens, and not again for the same reason until a listing succeeds or the account or
+    // baseURL changes.
+    const warn = (message: string) => {
+      if (message === lastFailure) return Effect.void
+      lastFailure = message
+      return Effect.logWarning(`model discovery failed: ${message}`)
+    }
+    const problem = (failure: Failure) => `/models ${explain(failure)}`
+
+    // Retries reuse the token and never ask again, since resolve() renews one close to expiry.
+    const list = (to: Target) =>
       Effect.gen(function* () {
         if ("problem" in to.baseURL) return yield* Effect.fail(new Error(to.baseURL.problem))
         const baseURL = to.baseURL.url
         const credential = yield* ctx.integration.connection.resolve(to.connection)
         if (credential?.type !== "oauth") return undefined
-        return { baseURL, entries: yield* listModels(baseURL, credential.access) }
+        const body = yield* getJSON(new URL(`${baseURL}/models`), credential.access, listTimeoutMs).pipe(
+          Effect.tapError((failure) => warn(problem(failure))),
+          Effect.retry({ schedule: retries(credential.expires), while: transient }),
+          Effect.mapError((failure) => new Error(problem(failure))),
+        )
+        return { baseURL, entries: yield* readModels(body) }
       })
 
-    // Lists once per account and baseURL: at startup, at sign-in or account switch, and when the baseURL changes.
-    const refresh = Effect.gen(function* () {
+    // For one account and baseURL, a listing only adds models and updates what they report. llama.cpp's router
+    // reports a model's size only while the model is loaded, and a session on a missing model fails before any step
+    // that could list again.
+    const apply = (to: Target, listed: { readonly baseURL: string; readonly entries: readonly Listed[] }) =>
+      Effect.gen(function* () {
+        // A change while /models answered lists by itself. Nothing yields between this check and the write below.
+        if ((yield* target)?.key !== to.key || listedFor !== to.key) return
+        const merged = new Map(found?.key === to.key ? found.entries.map((entry) => [entry.id, entry]) : [])
+        for (const { id, context } of listed.entries) merged.set(id, { id, context: context ?? merged.get(id)?.context })
+        const entries = [...merged.values()]
+        if (found?.key === to.key && JSON.stringify(found.entries) === JSON.stringify(entries)) return
+        found = { key: to.key, baseURL: listed.baseURL, entries }
+        yield* ctx.model.reload()
+      }).pipe(Effect.uninterruptible)
+
+    // A step lists again 30 seconds after the last attempt ended, retries included.
+    const attempt = (to: Target) =>
+      list(to).pipe(
+        Effect.flatMap((listed) => {
+          if (!listed) return Effect.void
+          lastFailure = undefined
+          return apply(to, listed)
+        }),
+        Effect.catch((error) => warn(error instanceof Error ? error.message : String(error))),
+        Effect.ensuring(
+          Effect.map(Clock.currentTimeMillis, (now) => {
+            lastListed = now
+          }),
+        ),
+      )
+
+    // At startup, sign-in, an account switch or a baseURL change: lists at once, in place of any listing waiting.
+    const retarget = Effect.gen(function* () {
       const to = yield* target
       if (to?.key === listedFor) return
       listedFor = to?.key
+      lastFailure = undefined
       if (found && found.key !== to?.key) {
         found = undefined
         yield* ctx.model.reload()
       }
-      if (!to) return
-      const listed = yield* list(to).pipe(
-        Effect.catch((error) =>
-          Effect.logWarning(`model discovery failed: ${error instanceof Error ? error.message : String(error)}`).pipe(
-            Effect.as(undefined),
-          ),
-        ),
-      )
-      // A change while /models answered has its own refresh queued.
-      if (!listed || (yield* target)?.key !== to.key) return
-      found = { key: to.key, ...listed }
-      yield* ctx.model.reload()
+      if (to) yield* FiberHandle.run(listing, attempt(to))
+      else yield* FiberHandle.clear(listing)
     })
 
-    const refreshes = yield* Queue.unbounded<void>()
-    yield* ctx.event.subscribe({ types: ["credential.switched", "provider.updated"] }).pipe(
-      Stream.filter((event) => event.type !== "credential.switched" || event.data.integrationID === providerID),
-      Stream.runForEach(() => Queue.offer(refreshes, undefined)),
+    // After a step on this provider, unless a listing is already running or waiting.
+    const afterStep = FiberHandle.run(
+      listing,
+      Effect.gen(function* () {
+        const wait = lastListed + Duration.toMillis(interval) - (yield* Clock.currentTimeMillis)
+        if (wait > 0) yield* Effect.sleep(Duration.millis(wait))
+        const to = yield* target
+        if (to && to.key === listedFor) yield* attempt(to)
+      }),
+      { onlyIfMissing: true },
+    )
+
+    const retargets = yield* Queue.unbounded<void>()
+    yield* ctx.event.subscribe({ types: ["credential.switched", "provider.updated", "session.step.started"] }).pipe(
+      Stream.runForEach((event) => {
+        switch (event.type) {
+          // A step starts once the provider answers or the request fails; a model the request loaded reports its
+          // size by then.
+          case "session.step.started":
+            return event.data.model.providerID === providerID ? Effect.asVoid(afterStep) : Effect.void
+          case "credential.switched":
+            return event.data.integrationID === providerID ? Queue.offer(retargets, undefined) : Effect.void
+          default:
+            return Queue.offer(retargets, undefined)
+        }
+      }),
       Effect.forkScoped({ startImmediately: true }),
     )
-    yield* Queue.offer(refreshes, undefined)
-    yield* Stream.fromQueue(refreshes).pipe(Stream.runForEach(() => refresh), Effect.forkScoped)
+    yield* Queue.offer(retargets, undefined)
+    yield* Stream.fromQueue(retargets).pipe(Stream.runForEach(() => retarget), Effect.forkScoped)
   })
 }

@@ -134,10 +134,16 @@ export function fetchJSON(url: string | URL, init: RequestInit, within: Deadline
 }
 
 // /models and search, which carry the access token.
-export function getJSON(url: URL, accessToken: string, what: string, timeoutMs: number) {
+export function getJSON(url: URL, accessToken: string, timeoutMs: number) {
   return Effect.suspend(() =>
     fetchJSON(url, { headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" } }, deadline(timeoutMs)),
-  ).pipe(Effect.mapError((failure) => new Error(`${what} ${explain(failure)}`)))
+  )
+}
+
+// What may pass if tried again; OpenCode retries a model request on these too.
+export function transient(failure: Failure): boolean {
+  if (failure.reason === "status") return failure.status === 408 || failure.status === 429 || failure.status >= 500
+  return failure.reason === "timeout" || failure.reason === "unreachable"
 }
 
 export function explain(failure: Failure): string {
