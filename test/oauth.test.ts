@@ -161,10 +161,13 @@ describe("options", () => {
       "issuer cannot have a query or fragment",
     )
     expect(() => parseOptions({ ...base, issuer: "https://auth.example", tokenEndpoint: "https://auth.example/t" })).toThrow(
-      "set issuer, or authorizationEndpoint and tokenEndpoint, not both",
+      "set issuer or explicit endpoints, not both",
     )
     expect(() => parseOptions({ ...base, tokenEndpoint: "https://auth.example/t" })).toThrow(
-      "set both authorizationEndpoint and tokenEndpoint, or leave out both and issuer",
+      "the authorization code grant requires authorizationEndpoint",
+    )
+    expect(() => parseOptions({ ...base, authorizationEndpoint: "https://auth.example/authorize" })).toThrow(
+      "explicit endpoints require tokenEndpoint",
     )
     expect(() => parseOptions(base)).not.toThrow()
     expect(() => parseOptions({ ...base, issuer: "" })).toThrow('at ["issuer"]')
@@ -630,6 +633,61 @@ function authServer(
   return { origin, issuer, options, paths, forms, [Symbol.dispose]: () => server.stop(true) }
 }
 
+// An authorization server that offers the device authorization grant (RFC 8628):
+// its metadata names the device endpoint, which answers with `device`; the token
+// endpoint answers the polling with the scripted `tokens`.
+function deviceServer(
+  input: {
+    metadata?: (issuer: string) => Record<string, unknown>
+    advertise?: boolean
+    device?: { status?: number; body: unknown }
+    tokens?: Array<Response | { status: number; body: unknown }>
+  } = {},
+) {
+  const deviceForms: Array<Record<string, string>> = []
+  const tokenForms: Array<Record<string, string>> = []
+  const device = input.device ?? {
+    body: {
+      device_code: "the-device-code",
+      user_code: "ABCD-EFGH",
+      verification_uri: "https://auth.example/device",
+      verification_uri_complete: "https://auth.example/device?user_code=ABCD-EFGH",
+      expires_in: 1800,
+      interval: 5,
+    },
+  }
+  const tokens = [...(input.tokens ?? [])]
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request): Promise<Response> {
+      const path = new URL(request.url).pathname
+      if (path === "/device") {
+        deviceForms.push(Object.fromEntries(new URLSearchParams(await request.text())))
+        return Response.json(device.body, { status: device.status ?? 200 })
+      }
+      if (path === "/token") {
+        tokenForms.push(Object.fromEntries(new URLSearchParams(await request.text())))
+        const next = tokens.shift() ?? { status: 500, body: {} }
+        return next instanceof Response ? next : Response.json(next.body, { status: next.status })
+      }
+      if (path !== "/.well-known/openid-configuration") return new Response(null, { status: 404 })
+      return Response.json({
+        issuer,
+        authorization_endpoint: `${origin}/authorize`,
+        token_endpoint: `${origin}/token`,
+        ...(input.advertise === false ? {} : { device_authorization_endpoint: `${origin}/device` }),
+        code_challenge_methods_supported: ["S256"],
+        ...input.metadata?.(issuer),
+      })
+    },
+  })
+  const origin = `http://127.0.0.1:${server.port}`
+  const issuer: string = origin
+  const options: Options = { provider: "example", clientID: "opencode", issuer, scope: "openid offline_access", grant: "device_code" }
+  return { origin, issuer, options, deviceForms, tokenForms, [Symbol.dispose]: () => server.stop(true) }
+}
+
 describe("the record of the server that issued a credential", () => {
   const renew = (options: Options, current: Credential.OAuth) =>
     registration(hostWith(), options).refresh?.(current) ?? Effect.die("no refresh")
@@ -1088,5 +1146,453 @@ describe("finding the server from the API", () => {
     using llm = api(naming(refusing.issuer))
     const error = await failure(signInWith(hostWith({ settings: { baseURL: llm.identifier } }), refusing.issuer))
     expect(error).toBe('token endpoint answered 400: "invalid_grant"')
+  })
+})
+
+describe("device authorization grant", () => {
+  // The device grant's token responses (RFC 8628 section 3.5).
+  const pending = { status: 400, body: { error: "authorization_pending" } }
+  const slowDown = { status: 400, body: { error: "slow_down" } }
+  const expired = { status: 400, body: { error: "expired_token" } }
+  const denied = { status: 400, body: { error: "access_denied" } }
+  const grant = "urn:ietf:params:oauth:grant-type:device_code"
+
+  // Starts a device sign-in and waits for the polling to settle.
+  function deviceSignIn(options: Options, host: PluginContext = hostWith()) {
+    const method = registration(host, options)
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const authorization = yield* method.authorize({})
+        if (authorization.mode !== "auto") throw new Error("expected an automatic callback")
+        const credential = yield* authorization.callback
+        return { authorization, credential }
+      }),
+    )
+  }
+
+  // The API's protected resource metadata, naming `issuer`.
+  const naming = (issuer: string) => (identifier: string) => ({
+    resource: identifier,
+    authorization_servers: [issuer],
+    scopes_supported: ["models:read"],
+  })
+
+  // Records the polling's sleeps, in ms, without actually waiting for them.
+  function withoutSleep() {
+    const sleeps: number[] = []
+    const slept = spyOn(Effect, "sleep").mockImplementation((duration) => {
+      sleeps.push(duration as number)
+      return Effect.succeed(undefined)
+    })
+    return { sleeps, restore: () => slept.mockRestore() }
+  }
+
+  // Like withoutSleep, but the fake sleeps advance a fake clock, so the
+  // polling's expiry check runs without waiting for the code to age.
+  function withClock() {
+    let now = Date.now()
+    const sleeps: number[] = []
+    const clock = spyOn(Date, "now").mockImplementation(() => now)
+    const slept = spyOn(Effect, "sleep").mockImplementation((duration) => {
+      sleeps.push(duration as number)
+      now += duration as number
+      return Effect.succeed(undefined)
+    })
+    return {
+      sleeps,
+      restore: () => {
+        slept.mockRestore()
+        clock.mockRestore()
+      },
+    }
+  }
+
+  test("asks the device endpoint for a code, shows the verification URL and code, and redeems it by polling", async () => {
+    using auth = deviceServer({ tokens: [bearer] })
+    const host = hostWith()
+    const { authorization, credential } = await Effect.runPromise(deviceSignIn(auth.options, host))
+
+    expect(auth.deviceForms).toEqual([{ client_id: "opencode", scope: "openid offline_access" }])
+    expect(authorization.url).toBe("https://auth.example/device?user_code=ABCD-EFGH")
+    expect(authorization.instructions).toContain("ABCD-EFGH")
+    expect(authorization.expiresAt).toBeGreaterThan(Date.now())
+    expect(auth.tokenForms).toEqual([{ grant_type: grant, device_code: "the-device-code", client_id: "opencode" }])
+    expect(credential).toMatchObject({ type: "oauth", methodID: "oauth", access: "access", refresh: "refresh" })
+    expect(credential.metadata).toEqual({ "opencode-oauth": { issuer: auth.issuer } })
+    expect(host.stored.get("binding/example")).toBe(auth.issuer)
+  })
+
+  test("uses the plain verification URI when the server sends no complete one", async () => {
+    using auth = deviceServer({
+      device: { body: { device_code: "d", user_code: "WXYZ", verification_uri: "https://auth.example/device", expires_in: 1800 } },
+      tokens: [bearer],
+    })
+    const { authorization } = await Effect.runPromise(deviceSignIn(auth.options))
+    expect(authorization.url).toBe("https://auth.example/device")
+    expect(authorization.instructions).toContain("WXYZ")
+  })
+
+  test("keeps polling while the user hasn't authorized, at the server's interval", async () => {
+    using auth = deviceServer({ tokens: [pending, pending, bearer] })
+    const { sleeps, restore } = withoutSleep()
+    try {
+      const { credential } = await Effect.runPromise(deviceSignIn(auth.options))
+      expect(auth.tokenForms.map((form) => form.grant_type)).toEqual([grant, grant, grant])
+      expect(sleeps).toEqual([5000, 5000])
+      expect(credential.access).toBe("access")
+    } finally {
+      restore()
+    }
+  })
+
+  test("lengthens the wait on slow_down, by five seconds each time", async () => {
+    using auth = deviceServer({ tokens: [slowDown, slowDown, bearer] })
+    const { sleeps, restore } = withoutSleep()
+    try {
+      const { credential } = await Effect.runPromise(deviceSignIn(auth.options))
+      expect(auth.tokenForms).toHaveLength(3)
+      expect(sleeps).toEqual([10000, 15000])
+      expect(credential.access).toBe("access")
+    } finally {
+      restore()
+    }
+  })
+
+  test("stops for an expired code or an error the server returns, without polling past it", async () => {
+    using auth = deviceServer({ tokens: [expired, bearer] })
+    expect(await failure(deviceSignIn(auth.options))).toBe("the device code expired before you finished signing in; sign in again")
+    expect(auth.tokenForms).toHaveLength(1)
+    using auth2 = deviceServer({ tokens: [denied, bearer] })
+    expect(await failure(deviceSignIn(auth2.options))).toBe('token endpoint answered with error "access_denied"')
+    expect(auth2.tokenForms).toHaveLength(1)
+  })
+
+  test("sends the resource with the device request and the polling, and records it", async () => {
+    using auth = deviceServer({ tokens: [bearer] })
+    const resource = "https://api.example/llm"
+    const { credential } = await Effect.runPromise(deviceSignIn({ ...auth.options, resource }))
+    expect(auth.deviceForms[0]).toMatchObject({ resource })
+    expect(auth.tokenForms[0]).toMatchObject({ grant_type: grant, resource })
+    expect(credential.metadata).toEqual({ "opencode-oauth": { issuer: auth.issuer, resource } })
+  })
+
+  test("sends authorizationParams with the device request, as the loopback flow does", async () => {
+    using auth = deviceServer({ tokens: [bearer] })
+    const { credential } = await Effect.runPromise(
+      deviceSignIn({ ...auth.options, authorizationParams: { audience: "https://api.example/llm" } }),
+    )
+    expect(auth.deviceForms[0]).toMatchObject({
+      client_id: "opencode",
+      scope: "openid offline_access",
+      audience: "https://api.example/llm",
+    })
+    expect(credential.access).toBe("access")
+  })
+
+  test("keeps polling through a transient token endpoint failure", async () => {
+    using auth = deviceServer({ tokens: [new Response(null, { status: 503 }), bearer] })
+    const { restore } = withoutSleep()
+    try {
+      const { credential } = await Effect.runPromise(deviceSignIn(auth.options))
+      expect(auth.tokenForms).toHaveLength(2)
+      expect(credential.access).toBe("access")
+    } finally {
+      restore()
+    }
+  })
+
+  test("doubles the wait on each transport failure, and resets it on an answer", async () => {
+    // 503, 503, then the server answers: the waits double, then return to the
+    // server's interval for the next pending.
+    using auth = deviceServer({ tokens: [new Response(null, { status: 503 }), new Response(null, { status: 503 }), pending, bearer] })
+    const { sleeps, restore } = withoutSleep()
+    try {
+      const { credential } = await Effect.runPromise(deviceSignIn(auth.options))
+      expect(auth.tokenForms).toHaveLength(4)
+      // Base interval 5s: miss→10s, miss→20s, answered(pending)→back to 5s.
+      expect(sleeps).toEqual([10000, 20000, 5000])
+      expect(credential.access).toBe("access")
+    } finally {
+      restore()
+    }
+  })
+
+  test("gives up after repeated transport failures, naming the fault, not an expired code", async () => {
+    // The device endpoint answers, but the token endpoint never does: after five
+    // misses the polling fails with the fault, having polled five times and not more.
+    using dead = tokenEndpoint([
+      new Response(null, { status: 503 }),
+      new Response(null, { status: 503 }),
+      new Response(null, { status: 503 }),
+      new Response(null, { status: 503 }),
+      new Response(null, { status: 503 }),
+    ])
+    using auth = deviceServer({ tokens: [] })
+    const options: Options = {
+      provider: "example",
+      clientID: "opencode",
+      authorizationEndpoint: "https://auth.example/authorize",
+      deviceAuthorizationEndpoint: `${auth.origin}/device`,
+      tokenEndpoint: dead.url,
+      grant: "device_code",
+      scope: "openid offline_access",
+    }
+    const { sleeps, restore } = withoutSleep()
+    try {
+      const error = await failure(deviceSignIn(options))
+      expect(error).toBe("token endpoint answered 503")
+      expect(dead.forms).toHaveLength(5)
+      expect(sleeps).toEqual([10000, 20000, 40000, 80000])
+      expect(error).not.toContain("the-device-code")
+    } finally {
+      restore()
+    }
+  })
+
+  test("fails on an unreachable token endpoint, not after the code expires", async () => {
+    // Nothing listens on the port: the polling must end on the transport fault,
+    // not wait out the code and report it as expired.
+    using auth = deviceServer({ tokens: [] })
+    const options: Options = {
+      provider: "example",
+      clientID: "opencode",
+      authorizationEndpoint: "https://auth.example/authorize",
+      deviceAuthorizationEndpoint: `${auth.origin}/device`,
+      tokenEndpoint: "http://127.0.0.1:9/token",
+      grant: "device_code",
+      scope: "openid offline_access",
+    }
+    const { restore } = withoutSleep()
+    try {
+      const error = await failure(deviceSignIn(options))
+      expect(error).toBe("token endpoint could not be reached")
+      expect(error).not.toContain("expired")
+    } finally {
+      restore()
+    }
+  })
+
+  test("reports the code as expired when its time runs out while the user is still signing in", async () => {
+    // The server keeps answering authorization_pending; the client's own
+    // expiresAt elapses first, ending the wait with the expiry, not a fault.
+    using auth = deviceServer({
+      device: { body: { device_code: "d", user_code: "ABCD-EFGH", verification_uri: "https://auth.example/device", expires_in: 1, interval: 1 } },
+      tokens: [pending, pending],
+    })
+    const { sleeps, restore } = withClock()
+    try {
+      expect(await failure(deviceSignIn(auth.options))).toBe("the device code expired before you finished signing in; sign in again")
+      expect(auth.tokenForms).toHaveLength(1)
+      expect(sleeps).toEqual([1000])
+    } finally {
+      restore()
+    }
+  })
+
+  test("fails when the token endpoint answers 200 with no access token", async () => {
+    using auth = deviceServer({ tokens: [Response.json({}, { status: 200 })] })
+    expect(await failure(deviceSignIn(auth.options))).toBe("token endpoint's response has no access token")
+    expect(auth.tokenForms).toHaveLength(1)
+  })
+
+  test("doesn't quote an error code it can't quote", async () => {
+    using auth = deviceServer({ tokens: [{ status: 400, body: { error: 'bad "code"' } }] })
+    expect(await failure(deviceSignIn(auth.options))).toBe("token endpoint answered with an error")
+  })
+
+  test("never shows the device code in an error, even when the server echoes it", async () => {
+    using auth = deviceServer({
+      tokens: [{ status: 400, body: { error: "access_denied", error_description: "the-device-code is not valid" } }],
+    })
+    const error = await failure(deviceSignIn(auth.options))
+    expect(error).toBe('token endpoint answered with error "access_denied"')
+    expect(error).not.toContain("the-device-code")
+  })
+
+  test("polls at the default five seconds when the server sends no interval", async () => {
+    using auth = deviceServer({
+      device: { body: { device_code: "d", user_code: "ABCD-EFGH", verification_uri: "https://auth.example/device", expires_in: 1800 } },
+      tokens: [pending, bearer],
+    })
+    const { sleeps, restore } = withoutSleep()
+    try {
+      await Effect.runPromise(deviceSignIn(auth.options))
+      expect(sleeps).toEqual([5000])
+    } finally {
+      restore()
+    }
+  })
+
+  test("fails at once when the device endpoint refuses the request", async () => {
+    using auth = deviceServer({ device: { status: 400, body: { error: "invalid_client" } }, tokens: [bearer] })
+    expect(await failure(deviceSignIn(auth.options))).toBe('device endpoint answered 400: "invalid_client"')
+    expect(auth.tokenForms).toHaveLength(0)
+  })
+
+  test("fails when the server offers no device endpoint", async () => {
+    using auth = authServer()
+    expect(await failure(Effect.scoped(registration(hostWith(), { ...auth.options, grant: "device_code" }).authorize({})))).toBe(
+      "the authorization server doesn't offer the device authorization grant; sign in where the browser can reach OpenCode, or use an issuer that does",
+    )
+    expect(auth.paths).not.toContain("/device")
+    expect(auth.paths).not.toContain("/token")
+  })
+
+  test("takes a configured device endpoint, without the issuer's metadata", async () => {
+    using auth = deviceServer({ tokens: [bearer] })
+    const options: Options = {
+      provider: "example",
+      clientID: "opencode",
+      authorizationEndpoint: `${auth.origin}/authorize`,
+      deviceAuthorizationEndpoint: `${auth.origin}/device`,
+      tokenEndpoint: `${auth.origin}/token`,
+      grant: "device_code",
+      scope: "openid offline_access",
+    }
+    const { authorization, credential } = await Effect.runPromise(deviceSignIn(options))
+    expect(auth.deviceForms[0]).toMatchObject({ client_id: "opencode", scope: "openid offline_access" })
+    expect(authorization.url).toBe("https://auth.example/device?user_code=ABCD-EFGH")
+    expect(credential.access).toBe("access")
+    expect(credential.metadata).toEqual({ "opencode-oauth": { tokenEndpoint: `${auth.origin}/token` } })
+  })
+
+  test("refuses a device endpoint it can't use, and a response with no valid code", async () => {
+    using auth = deviceServer({ tokens: [bearer] })
+    const badEndpoint = (deviceAuthorizationEndpoint: string) =>
+      parseOptions({
+        provider: "example",
+        clientID: "opencode",
+        authorizationEndpoint: `${auth.origin}/authorize`,
+        deviceAuthorizationEndpoint,
+        tokenEndpoint: `${auth.origin}/token`,
+        grant: "device_code",
+      })
+    expect(() => badEndpoint("http://elsewhere.example/device")).toThrow("deviceAuthorizationEndpoint must be an https URL")
+    expect(() => badEndpoint(`${auth.origin}/device#`)).toThrow("deviceAuthorizationEndpoint cannot have a fragment")
+    using auth2 = deviceServer({
+      device: { body: { user_code: "ABCD", verification_uri: "https://auth.example/device", expires_in: 1800 } },
+      tokens: [],
+    })
+    expect(await failure(deviceSignIn(auth2.options))).toBe("device endpoint's response has no valid device_code")
+  })
+
+  test("needs a device endpoint when the endpoints are set, and refuses issuer with one", () => {
+    const endpoints = {
+      provider: "example",
+      clientID: "opencode",
+      authorizationEndpoint: "https://auth.example/authorize",
+      tokenEndpoint: "https://auth.example/token",
+      grant: "device_code",
+    }
+    expect(() => parseOptions(endpoints)).toThrow("the device authorization grant requires deviceAuthorizationEndpoint")
+    expect(() =>
+      parseOptions({ ...endpoints, deviceAuthorizationEndpoint: "https://auth.example/device" }),
+    ).not.toThrow()
+    // The device grant never uses the authorization endpoint, so it isn't required.
+    expect(() =>
+      parseOptions({
+        provider: "example",
+        clientID: "opencode",
+        tokenEndpoint: "https://auth.example/token",
+        deviceAuthorizationEndpoint: "https://auth.example/device",
+        grant: "device_code",
+      }),
+    ).not.toThrow()
+    expect(() =>
+      parseOptions({
+        provider: "example",
+        clientID: "opencode",
+        deviceAuthorizationEndpoint: "https://auth.example/device",
+        grant: "device_code",
+      }),
+    ).toThrow("explicit endpoints require tokenEndpoint")
+    expect(() =>
+      parseOptions({
+        provider: "example",
+        clientID: "opencode",
+        issuer: "https://auth.example",
+        deviceAuthorizationEndpoint: "https://auth.example/device",
+        grant: "device_code",
+      }),
+    ).toThrow("set issuer or explicit endpoints, not both")
+  })
+
+  test("refuses a grant value it doesn't know, so a typo fails rather than picking a flow", () => {
+    for (const grant of ["device", "device_code ", true])
+      expect(() => parseOptions({ provider: "example", clientID: "opencode", grant })).toThrow(
+        'Expected "authorization_code" | "device_code"',
+      )
+    expect(() => parseOptions({ provider: "example", clientID: "opencode", grant: "authorization_code" })).not.toThrow()
+    expect(() => parseOptions({ provider: "example", clientID: "opencode" })).not.toThrow()
+  })
+
+  test("finds the server from the API and signs in with the device grant, recording and binding it", async () => {
+    using auth = deviceServer({
+      metadata: () => ({ authorization_response_iss_parameter_supported: true, scopes_supported: ["openid", "offline_access"] }),
+      tokens: [bearer],
+    })
+    using llm = api(naming(auth.issuer))
+    const host = hostWith({ settings: { baseURL: llm.identifier } })
+    const { credential } = await Effect.runPromise(deviceSignIn({ provider: "example", clientID: "opencode", grant: "device_code" }, host))
+    expect(auth.deviceForms[0]).toMatchObject({ resource: llm.identifier, scope: "models:read offline_access" })
+    expect(auth.tokenForms[0]).toMatchObject({ grant_type: grant, resource: llm.identifier })
+    expect(credential.metadata).toEqual({ "opencode-oauth": { issuer: auth.issuer, resource: llm.identifier } })
+    expect(host.stored.get("binding/example")).toBe(auth.issuer)
+  })
+
+  test("fails with the device endpoint advice when the server the API names offers none", async () => {
+    using auth = authServer({ metadata: () => ({ authorization_response_iss_parameter_supported: true }) })
+    using llm = api(naming(auth.issuer))
+    const host = hostWith({ settings: { baseURL: llm.identifier } })
+    const error = await failure(
+      Effect.scoped(registration(host, { provider: "example", clientID: "opencode", grant: "device_code" }).authorize({})),
+    )
+    expect(error).toBe(
+      "the device authorization grant needs a device endpoint; set deviceAuthorizationEndpoint, or issuer for a server that publishes it",
+    )
+    expect(auth.paths).not.toContain("/device")
+  })
+
+  test("uses a configured device endpoint for the server the API names, when the metadata offers none", async () => {
+    using auth = deviceServer({
+      advertise: false,
+      metadata: () => ({ authorization_response_iss_parameter_supported: true, scopes_supported: ["openid", "offline_access"] }),
+      tokens: [bearer],
+    })
+    using llm = api(naming(auth.issuer))
+    const host = hostWith({ settings: { baseURL: llm.identifier } })
+    const options: Options = {
+      provider: "example",
+      clientID: "opencode",
+      grant: "device_code",
+      deviceAuthorizationEndpoint: `${auth.origin}/device`,
+    }
+    const { credential } = await Effect.runPromise(deviceSignIn(options, host))
+    expect(auth.deviceForms).toHaveLength(1)
+    expect(credential.access).toBe("access")
+    expect(credential.metadata).toEqual({ "opencode-oauth": { issuer: auth.issuer, resource: llm.identifier } })
+  })
+
+  test("prefers the configured device endpoint over one the metadata publishes", async () => {
+    // The API names `named`, whose metadata publishes a device endpoint, but the
+    // option points elsewhere: the code comes from there, the token from `named`.
+    using named = deviceServer({
+      metadata: () => ({ authorization_response_iss_parameter_supported: true, scopes_supported: ["openid", "offline_access"] }),
+      tokens: [bearer],
+    })
+    using custom = deviceServer({ advertise: false, tokens: [] })
+    using llm = api(naming(named.issuer))
+    const host = hostWith({ settings: { baseURL: llm.identifier } })
+    const options: Options = {
+      provider: "example",
+      clientID: "opencode",
+      grant: "device_code",
+      deviceAuthorizationEndpoint: `${custom.origin}/device`,
+    }
+    const { credential } = await Effect.runPromise(deviceSignIn(options, host))
+    expect(named.deviceForms).toHaveLength(0)
+    expect(custom.deviceForms).toHaveLength(1)
+    expect(credential.access).toBe("access")
+    expect(credential.metadata).toEqual({ "opencode-oauth": { issuer: named.issuer, resource: llm.identifier } })
   })
 })
