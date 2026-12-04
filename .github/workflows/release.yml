@@ -37,7 +37,7 @@ jobs:
       # Needs npm 11.15+ for `npm stage publish`. No registry-url: its .npmrc holds
       # an unset ${NODE_AUTH_TOKEN}, which npm sends as a literal token when the
       # OIDC exchange fails, so the failure shows as a 404 instead of ENEEDAUTH.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26.14.0
           package-manager-cache: false
