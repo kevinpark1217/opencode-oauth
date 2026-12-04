@@ -224,9 +224,9 @@ The SearXNG instance must allow JSON output (`json` in `search.formats` in its
 - An authorization response that repeats a parameter the plugin reads ends the
   sign-in (RFC 6749 section 3.1), so a planted value can't hide the real one.
 - A renewal OpenCode stops waiting for still finishes, and the same OpenCode
-  server's next try takes its result rather than sending the spent refresh
-  token again, so a server that revokes a reused rotated refresh token doesn't
-  sign you out.
+  server's next try, however much later, takes its result rather than sending
+  the spent refresh token again, so a server that revokes a reused rotated
+  refresh token doesn't sign you out.
 - A JSON response is refused past 4 MiB, counted as it arrives and, if it
   comes compressed, as it decodes, so no server can make OpenCode hold a huge
   body.
