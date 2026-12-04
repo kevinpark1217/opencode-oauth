@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.8.0](https://github.com/kevinpark1217/opencode-oauth/compare/v0.7.0...v0.8.0) (2026-12-04)
+
+
+### Features
+
+* list models again after use and retry a listing that can pass ([#73](https://github.com/kevinpark1217/opencode-oauth/issues/73)) ([e65cca6](https://github.com/kevinpark1217/opencode-oauth/commit/e65cca6f2a3a7626d42bdef375008e93bfd0885b))
+
+
+### Bug Fixes
+
+* keep a rotated renewal until OpenCode has it ([#78](https://github.com/kevinpark1217/opencode-oauth/issues/78)) ([49db664](https://github.com/kevinpark1217/opencode-oauth/commit/49db66450e3aa50393e130a07d65ffae45fbb6c6))
+
 ## [0.7.0](https://github.com/kevinpark1217/opencode-oauth/compare/v0.6.0...v0.7.0) (2026-11-29)
 
 
