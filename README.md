@@ -9,9 +9,10 @@ through a [SearXNG](https://docs.searxng.org) instance behind the same sign-in.
 
 OpenCode opens the browser for the authorization code grant with PKCE
 ([RFC 7636](https://www.rfc-editor.org/rfc/rfc7636)) on a loopback redirect
-([RFC 8252](https://www.rfc-editor.org/rfc/rfc8252)), stores the tokens, renews
-them with the refresh token, and sends the access token to the provider as its
-bearer. Nothing in the plugin is specific to one identity provider.
+([RFC 8252](https://www.rfc-editor.org/rfc/rfc8252)) or uses the device
+authorization grant ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628)),
+stores the tokens, renews them with the refresh token, and sends the access token
+to the provider as its bearer. Nothing in the plugin is specific to one identity provider.
 
 ![Signing in through an identity provider with /connect, then chatting with the provider in OpenCode](.github/assets/demo.gif)
 
@@ -26,6 +27,9 @@ bearer. Nothing in the plugin is specific to one identity provider.
   - allows the redirect URI `http://127.0.0.1:<port>/callback`. A server that
     follows RFC 8252 section 7.3 accepts a loopback redirect on any port, so
     `port` can stay unset; otherwise register a fixed port and set `port` to it;
+    Alternatively, for the device authorization grant, the server
+    advertises a `device_authorization_endpoint` in its metadata, or the
+    `deviceAuthorizationEndpoint` option names one. See the `grant` option below.
   - is issued refresh tokens, often by granting it the `offline_access` scope;
   - is issued Bearer access tokens, with `token_type` and `expires_in` in token
     responses. OpenCode sends the token as a Bearer token, so another type, such
@@ -105,8 +109,9 @@ Pinning a version (`opencode-oauth@<version>`) turns update checks off.
 |---|---|---|
 | `provider` | yes | The key of the provider in `providers` that the plugin signs in to. |
 | `clientID` | yes | The client ID registered with the authorization server. |
-| `issuer` | no | The authorization server's issuer, such as `https://auth.example.com/realms/example`. The plugin reads the endpoints from the server's metadata (OpenID Connect Discovery or RFC 8414). Leave it and both endpoints out for the plugin to find the server from the API: see below. |
-| `authorizationEndpoint`, `tokenEndpoint` | no, instead of `issuer` | The endpoints themselves, for a server that publishes no metadata, or whose metadata names a different issuer. |
+| `issuer` | no | The authorization server's issuer, such as `https://auth.example.com/realms/example`. The plugin reads the endpoints from the server's metadata (OpenID Connect Discovery or RFC 8414). Leave it and the endpoints out for the plugin to find the server from the API: see below. |
+| `authorizationEndpoint`, `deviceAuthorizationEndpoint`, `tokenEndpoint` | no, instead of `issuer` | The endpoints themselves, for a server that publishes no metadata, or whose metadata names a different issuer. |
+| `grant` | no | The OAuth grant the sign-in uses: `authorization_code` (the default) opens the browser and catches the redirect on `127.0.0.1`; `device_code` (RFC 8628) has the user enter a short code on any device, so the browser need not reach OpenCode's machine. |
 | `scope` | no | The scopes to request, space-separated, such as `openid offline_access`. Include what gets you a refresh token. Unset, the plugin requests no scope of its own, which leaves the choice to the server, or the API's scopes when it finds the server from the API; set, it replaces the server's default. |
 | `resource` | no | The API the access token is for, such as `https://llm.example.com`, for a server that issues tokens per resource (RFC 8707). It is sent with the sign-in and every token request, so sign in again after changing it. When the plugin finds the server from the API, it defaults to the `baseURL`. |
 | `port` | no | The loopback redirect's port. Unset or `0` lets the OS pick one. |
@@ -125,8 +130,9 @@ an `https` issuer's metadata must name `https` endpoints.
 
 ### Finding the server from the API
 
-With none of `issuer`, `authorizationEndpoint` and `tokenEndpoint` set, sign-in
-reads the API's protected resource metadata (RFC 9728) for the provider's
+With none of `issuer`, `authorizationEndpoint`, `deviceAuthorizationEndpoint`
+and `tokenEndpoint` set, sign-in reads the API's protected resource metadata
+(RFC 9728) for the provider's
 `baseURL`: for `https://llm.example.com/v1`, at
 `https://llm.example.com/.well-known/oauth-protected-resource/v1`. The
 document must name one authorization server, which must advertise RFC 9207
@@ -204,7 +210,10 @@ The SearXNG instance must allow JSON output (`json` in `search.formats` in its
 - **During a sign-in only**, the plugin listens on `127.0.0.1` for the redirect,
   and closes the listener as soon as the attempt ends. The listener runs in
   OpenCode's server, so sign in where the browser is: an OpenCode server on
-  another host (`opencode attach`, SSH) never receives the redirect.
+  another host (`opencode attach`, SSH) never receives the redirect. When the
+  server offers the device authorization grant, set `grant` to `device_code` and
+  sign in that way instead: the user enters a short code on any device, and no
+  redirect reaches this machine.
 - **A failed search** reaches the model only as "Unable to search the web for
   …": OpenCode keeps the reason, such as a needed sign-in, out of the tool's
   output.
@@ -216,6 +225,9 @@ The SearXNG instance must allow JSON output (`json` in `search.formats` in its
   a redirect.
 - The redirect listener accepts only the callback carrying this attempt's
   `state`; anything else on the port is refused without ending the sign-in.
+- With the device authorization grant, the `device_code` the server issues stays
+  on this machine: it is sent only to the token endpoint, and never appears in
+  an error or a log. The user enters only the short `user_code`.
 - With `issuer`, the server's metadata must name that same issuer, and an
   authorization response from another issuer is refused (RFC 9207). Found from
   the API, the server must send its issuer in every response: one loopback
