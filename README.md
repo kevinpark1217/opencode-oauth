@@ -72,13 +72,13 @@ The browser opens your identity provider, and after you sign in the tab says so.
 OpenCode renews the token on its own from then on.
 
 The plugin adds the models that the provider's `/models` lists, named by their
-IDs, with the context size vLLM, SGLang or llama.cpp reports and OpenCode's
-defaults otherwise. A model you list under `models` keeps that context unless
-its entry sets a `limit`, and also gets OpenCode's reasoning-effort variants; an
-entry under another key that sets `modelID` starts from OpenCode's defaults.
-Set `model` to `"my-llm/<model ID>"` to make one your default. The plugin reads
-the `baseURL` as OpenCode does, filling `${NAME}` variables, and logs why when
-it can't.
+IDs, with the context size vLLM, SGLang or llama.cpp reports (from LiteLLM, its
+input limit) and LiteLLM's output limit, and OpenCode's defaults otherwise. A
+model you list under `models` keeps these unless its entry's `limit` sets them,
+and also gets OpenCode's reasoning-effort variants; an entry under another key
+that sets `modelID` starts from OpenCode's defaults. Set `model` to
+`"my-llm/<model ID>"` to make one your default. The plugin reads the `baseURL`
+as OpenCode does, filling `${NAME}` variables, and logs why when it can't.
 
 The plugin lists again after the provider is used, at most every 30 seconds,
 and, while its token is valid, retries a server it can't reach, so a model added
@@ -112,7 +112,7 @@ Pinning a version (`opencode-oauth@<version>`) turns update checks off.
 | `port` | no | The loopback redirect's port. Unset or `0` lets the OS pick one. |
 | `authorizationParams` | no | Extra parameters for the authorization request, such as `{ "audience": "https://llm.example.com" }` for a server that picks the access token's audience from one. It cannot set `resource`, or replace the parameters the grant sets itself. |
 | `searchURL` | no | A SearXNG search endpoint that accepts the same access token, such as `https://search.example.com/search`. See below. |
-| `discoverModels` | no | `false` stops the plugin reading the provider's `/models`: it adds no models and takes no context sizes. |
+| `discoverModels` | no | `false` stops the plugin reading the provider's `/models`: it adds no models and takes nothing from the list. |
 
 An option not listed here, such as a misspelled one, stops the plugin loading,
 and `/plugins` names it.
