@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.9.0](https://github.com/kevinpark1217/opencode-oauth/compare/v0.8.0...v0.9.0) (2026-12-12)
+
+
+### Features
+
+* take a loaded llama.cpp model's input types from /models ([#84](https://github.com/kevinpark1217/opencode-oauth/issues/84)) ([2ec46c7](https://github.com/kevinpark1217/opencode-oauth/commit/2ec46c7f525b6d33ada56cb646373e0b06dbbd2f))
+* take LiteLLM's input and output limits from /models ([#83](https://github.com/kevinpark1217/opencode-oauth/issues/83)) ([3d6e26e](https://github.com/kevinpark1217/opencode-oauth/commit/3d6e26ebe82179c19f4207665fff918737fc9657))
+
 ## [0.8.0](https://github.com/kevinpark1217/opencode-oauth/compare/v0.7.0...v0.8.0) (2026-12-04)
 
 
