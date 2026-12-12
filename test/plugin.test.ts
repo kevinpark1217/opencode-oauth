@@ -420,6 +420,55 @@ describe("model discovery", () => {
         }),
     ))
 
+  test("takes a loaded llama.cpp model's input types from /models, and keeps them once it unloads", () => {
+    const answers = [
+      () =>
+        listing(
+          { id: "vision", meta: { n_ctx: 8192 }, architecture: { input_modalities: ["text", "image"] } },
+          { id: "text-only", meta: { n_ctx: 8192 }, architecture: { input_modalities: ["text"] } },
+          { id: "unloaded", architecture: { input_modalities: ["text"] } },
+          { id: "no-text", meta: {}, architecture: { input_modalities: ["image"] } },
+          { id: "odd", meta: {}, architecture: { input_modalities: "text" } },
+        ),
+      () =>
+        listing(
+          { id: "vision", meta: { n_ctx: 8192 }, architecture: { input_modalities: ["text"] } },
+          { id: "text-only", architecture: { input_modalities: ["text", "image"] } },
+          { id: "unloaded", meta: { n_ctx: 4096 }, architecture: { input_modalities: ["text", "audio"] } },
+        ),
+    ]
+    return discover(
+      () => answers.shift()!(),
+      ({ requests, shown, reloaded, step, adjust }) =>
+        Effect.gen(function* () {
+          yield* reloaded(1)
+          const input = () => [...shown()].map(([id, model]) => [id, model.capabilities.input])
+          const { input: defaults } = Model.Info.default(providerID, Model.ID.make("any")).capabilities
+          expect(input()).toEqual([
+            ["configured", defaults],
+            ["vision", ["text", "image"]],
+            ["text-only", ["text"]],
+            ["unloaded", defaults],
+            ["no-text", defaults],
+            ["odd", defaults],
+          ])
+          yield* step("example")
+          yield* pause(20)
+          yield* adjust("30 seconds")
+          yield* until(() => requests.length >= 2)
+          yield* reloaded(2)
+          expect(input()).toEqual([
+            ["configured", defaults],
+            ["vision", ["text"]],
+            ["text-only", ["text"]],
+            ["unloaded", ["text", "audio"]],
+            ["no-text", defaults],
+            ["odd", defaults],
+          ])
+        }),
+    )
+  })
+
   test("loads without waiting for /models", () =>
     discover(
       () => new Promise<Response>(() => {}),

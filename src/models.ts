@@ -20,6 +20,19 @@ const isAdapter = Schema.is(Schema.Struct({ parent: Schema.NonEmptyString }))
 // OpenCode's room for output on the default context.
 const hasMaxInputTokens = Schema.is(Schema.Struct({ max_input_tokens: Tokens }))
 const hasMaxOutputTokens = Schema.is(Schema.Struct({ max_output_tokens: Tokens }))
+// llama.cpp reports the input types of a loaded model, which it lists with meta. Its router reports ["text"] for a
+// model it hasn't loaded, unless it finds a projector offline; before llama.cpp PR 29987 it kept that guess for a
+// loaded model too. A list without text isn't a chat model's input.
+const hasInputTypes = Schema.is(
+  Schema.Struct({
+    meta: Schema.Record(Schema.String, Schema.Unknown),
+    architecture: Schema.Struct({ input_modalities: Schema.Array(Schema.String) }),
+  }),
+)
+const inputTypesOf = (model: object) =>
+  hasInputTypes(model) && model.architecture.input_modalities.includes("text")
+    ? model.architecture.input_modalities
+    : undefined
 
 const listTimeoutMs = 10_000
 // How often a listing after use or a retry may run, as OpenCode lists its local servers.
@@ -32,6 +45,7 @@ interface Listed {
   readonly id: string
   readonly context: number | undefined
   readonly output: number | undefined
+  readonly inputTypes: readonly string[] | undefined
 }
 
 function readModels(body: unknown) {
@@ -47,6 +61,7 @@ function readModels(body: unknown) {
           (isAdapter(model) ? sizes.get(model.parent) : undefined) ??
           (hasMaxInputTokens(model) ? model.max_input_tokens : undefined),
         output: hasMaxOutputTokens(model) ? model.max_output_tokens : undefined,
+        inputTypes: inputTypesOf(model),
       }))
     }),
   )
@@ -68,10 +83,11 @@ export function discoverModels(ctx: Plugin.Context, providerID: string) {
     yield* ctx.model.transform((models) => {
       const read = readBaseURL(models.provider.get(providerID)?.provider.settings)
       if (!found || !read || !("url" in read) || found.baseURL !== read.url) return
-      for (const { id, context, output } of found.entries)
+      for (const { id, context, output, inputTypes } of found.entries)
         models.update(providerID, id, (model) => {
           if (context) model.limit.context = context
           if (output) model.limit.output = output
+          if (inputTypes) model.capabilities.input = [...inputTypes]
         })
     })
 
@@ -111,16 +127,21 @@ export function discoverModels(ctx: Plugin.Context, providerID: string) {
       })
 
     // For one account and baseURL, a listing only adds models and updates what they report. llama.cpp's router
-    // reports a model's size only while the model is loaded, and a session on a missing model fails before any step
-    // that could list again.
+    // reports a model's size, and the input types that count, only while the model is loaded, and a session on a
+    // missing model fails before any step that could list again.
     const apply = (to: Target, listed: { readonly baseURL: string; readonly entries: readonly Listed[] }) =>
       Effect.gen(function* () {
         // A change while /models answered lists by itself. Nothing yields between this check and the write below.
         if ((yield* target)?.key !== to.key || listedFor !== to.key) return
         const merged = new Map(found?.key === to.key ? found.entries.map((entry) => [entry.id, entry]) : [])
-        for (const { id, context, output } of listed.entries) {
+        for (const { id, context, output, inputTypes } of listed.entries) {
           const before = merged.get(id)
-          merged.set(id, { id, context: context ?? before?.context, output: output ?? before?.output })
+          merged.set(id, {
+            id,
+            context: context ?? before?.context,
+            output: output ?? before?.output,
+            inputTypes: inputTypes ?? before?.inputTypes,
+          })
         }
         const entries = [...merged.values()]
         if (found?.key === to.key && JSON.stringify(found.entries) === JSON.stringify(entries)) return
@@ -175,7 +196,7 @@ export function discoverModels(ctx: Plugin.Context, providerID: string) {
       Stream.runForEach((event) => {
         switch (event.type) {
           // A step starts once the provider answers or the request fails; a model the request loaded reports its
-          // size by then.
+          // size and input types by then.
           case "session.step.started":
             return event.data.model.providerID === providerID ? Effect.asVoid(afterStep) : Effect.void
           case "credential.switched":
