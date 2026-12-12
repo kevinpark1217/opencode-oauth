@@ -74,18 +74,20 @@ OpenCode renews the token on its own from then on.
 The plugin adds the models that the provider's `/models` lists, named by their
 IDs, with the context size vLLM, SGLang or llama.cpp reports (from LiteLLM, its
 input limit) and LiteLLM's output limit, and OpenCode's defaults otherwise. A
-model you list under `models` keeps these unless its entry's `limit` sets them,
-and also gets OpenCode's reasoning-effort variants; an entry under another key
-that sets `modelID` starts from OpenCode's defaults. Set `model` to
-`"my-llm/<model ID>"` to make one your default. The plugin reads the `baseURL`
-as OpenCode does, filling `${NAME}` variables, and logs why when it can't.
+model llama.cpp has loaded also gets the input types it reports, so one without
+a vision projector isn't offered images. A model you list under `models` keeps
+these unless its entry's `limit` or `capabilities.input` sets them, and also
+gets OpenCode's reasoning-effort variants; an entry under another key that sets
+`modelID` starts from OpenCode's defaults. Set `model` to `"my-llm/<model ID>"`
+to make one your default. The plugin reads the `baseURL` as OpenCode does,
+filling `${NAME}` variables, and logs why when it can't.
 
 The plugin lists again after the provider is used, at most every 30 seconds,
 and, while its token is valid, retries a server it can't reach, so a model added
-on the server shows up and one loaded later gets its size. If the server stays
-down longer, or the token can't be renewed, the models show up after you use one
-the config lists, sign in again or restart OpenCode. A model the server drops
-stays until you sign in again or restart.
+on the server shows up and one loaded later gets its size and input types. If
+the server stays down longer, or the token can't be renewed, the models show up
+after you use one the config lists, sign in again or restart OpenCode. A model
+the server drops stays until you sign in again or restart.
 
 Each plugin entry signs in to one provider, and replaces that provider's API key
 method with the sign-in.
