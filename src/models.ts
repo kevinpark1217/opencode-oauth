@@ -6,16 +6,20 @@ import { explain, type Failure, getJSON, transient } from "./fetch.js"
 const ModelList = Schema.Struct({ data: Schema.Array(Schema.Unknown) })
 const isModel = Schema.is(Schema.Struct({ id: Schema.NonEmptyString }))
 
+const Tokens = Schema.Int.check(Schema.isGreaterThan(0))
 // The context the server serves: vLLM and SGLang report it as max_model_len, llama.cpp as meta.n_ctx (its
 // n_ctx_train is the model's training context).
-const ContextSize = Schema.Int.check(Schema.isGreaterThan(0))
-const hasMaxModelLen = Schema.is(Schema.Struct({ max_model_len: ContextSize }))
-const hasNCtx = Schema.is(Schema.Struct({ meta: Schema.Struct({ n_ctx: ContextSize }) }))
-// vLLM and SGLang list a LoRA adapter without one, naming the base model it runs on as its parent.
-const isAdapter = Schema.is(Schema.Struct({ parent: Schema.NonEmptyString }))
-
+const hasMaxModelLen = Schema.is(Schema.Struct({ max_model_len: Tokens }))
+const hasNCtx = Schema.is(Schema.Struct({ meta: Schema.Struct({ n_ctx: Tokens }) }))
 const contextOf = (model: object) =>
   hasMaxModelLen(model) ? model.max_model_len : hasNCtx(model) ? model.meta.n_ctx : undefined
+// vLLM and SGLang list a LoRA adapter without one, naming the base model it runs on as its parent.
+const isAdapter = Schema.is(Schema.Struct({ parent: Schema.NonEmptyString }))
+// LiteLLM reports the limits its model map or config knows. The input limit can be below the full window where the
+// provider reserves room for output, so as the context it usually errs on the safe side; as limit.input it would leave
+// OpenCode's room for output on the default context.
+const hasMaxInputTokens = Schema.is(Schema.Struct({ max_input_tokens: Tokens }))
+const hasMaxOutputTokens = Schema.is(Schema.Struct({ max_output_tokens: Tokens }))
 
 const listTimeoutMs = 10_000
 // How often a listing after use or a retry may run, as OpenCode lists its local servers.
@@ -27,6 +31,7 @@ const retries = (expires: number) =>
 interface Listed {
   readonly id: string
   readonly context: number | undefined
+  readonly output: number | undefined
 }
 
 function readModels(body: unknown) {
@@ -37,7 +42,11 @@ function readModels(body: unknown) {
       const sizes = new Map(models.map((model) => [model.id, contextOf(model)]))
       return models.map((model) => ({
         id: model.id,
-        context: sizes.get(model.id) ?? (isAdapter(model) ? sizes.get(model.parent) : undefined),
+        context:
+          sizes.get(model.id) ??
+          (isAdapter(model) ? sizes.get(model.parent) : undefined) ??
+          (hasMaxInputTokens(model) ? model.max_input_tokens : undefined),
+        output: hasMaxOutputTokens(model) ? model.max_output_tokens : undefined,
       }))
     }),
   )
@@ -55,13 +64,14 @@ export function discoverModels(ctx: Plugin.Context, providerID: string) {
 
     // OpenCode applies the config's providers after plugins' provider transforms, so models are added in the model
     // chain. A new model starts from OpenCode's model defaults. The config's model entries apply later in the same
-    // chain, field by field, so a model the config lists takes the context too unless its entry sets one.
+    // chain, field by field, so a model the config lists takes what /models reported too, unless its entry sets it.
     yield* ctx.model.transform((models) => {
       const read = readBaseURL(models.provider.get(providerID)?.provider.settings)
       if (!found || !read || !("url" in read) || found.baseURL !== read.url) return
-      for (const { id, context } of found.entries)
+      for (const { id, context, output } of found.entries)
         models.update(providerID, id, (model) => {
           if (context) model.limit.context = context
+          if (output) model.limit.output = output
         })
     })
 
@@ -108,7 +118,10 @@ export function discoverModels(ctx: Plugin.Context, providerID: string) {
         // A change while /models answered lists by itself. Nothing yields between this check and the write below.
         if ((yield* target)?.key !== to.key || listedFor !== to.key) return
         const merged = new Map(found?.key === to.key ? found.entries.map((entry) => [entry.id, entry]) : [])
-        for (const { id, context } of listed.entries) merged.set(id, { id, context: context ?? merged.get(id)?.context })
+        for (const { id, context, output } of listed.entries) {
+          const before = merged.get(id)
+          merged.set(id, { id, context: context ?? before?.context, output: output ?? before?.output })
+        }
         const entries = [...merged.values()]
         if (found?.key === to.key && JSON.stringify(found.entries) === JSON.stringify(entries)) return
         found = { key: to.key, baseURL: listed.baseURL, entries }

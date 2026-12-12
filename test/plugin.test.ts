@@ -390,7 +390,7 @@ describe("model discovery", () => {
         }),
     ))
 
-  test("takes each model's context from /models, configured ones too, and only a size the server serves", () =>
+  test("takes each model's context and output limit from /models, configured ones too, and only positive whole counts", () =>
     discover(
       () =>
         listing(
@@ -399,17 +399,23 @@ describe("model discovery", () => {
           { id: "adapter", parent: "configured", max_model_len: null },
           { id: "odd", max_model_len: "8192", meta: { n_ctx: -1 } },
           { id: "fraction", max_model_len: 8192.5 },
+          { id: "litellm", max_input_tokens: 128_000, max_output_tokens: 8192 },
+          { id: "served", max_model_len: 65_536, max_input_tokens: 100 },
+          { id: "odd-limits", max_input_tokens: 8192.5, max_output_tokens: "8192" },
         ),
       ({ shown, reloaded }) =>
         Effect.gen(function* () {
           yield* reloaded(1)
-          const { context } = Model.Info.default(providerID, Model.ID.make("any")).limit
-          expect([...shown()].map(([id, model]) => [id, model.limit.context])).toEqual([
-            ["configured", 262_144],
-            ["llama", 8192],
-            ["adapter", 262_144],
-            ["odd", context],
-            ["fraction", context],
+          const { context, output } = Model.Info.default(providerID, Model.ID.make("any")).limit
+          expect([...shown()].map(([id, model]) => [id, model.limit.context, model.limit.output])).toEqual([
+            ["configured", 262_144, output],
+            ["llama", 8192, output],
+            ["adapter", 262_144, output],
+            ["odd", context, output],
+            ["fraction", context, output],
+            ["litellm", 128_000, 8192],
+            ["served", 65_536, output],
+            ["odd-limits", context, output],
           ])
         }),
     ))
@@ -576,9 +582,14 @@ describe("model discovery", () => {
 
   test("keeps each model and what it last reported for the account and baseURL, and reloads only on a change", () => {
     const answers = [
-      () => listing({ id: "llama", meta: { n_ctx: 8192 } }, { id: "adapter" }),
-      () => listing({ id: "llama" }, { id: "added", max_model_len: 4096 }),
-      () => listing({ id: "llama" }),
+      () => listing({ id: "llama", meta: { n_ctx: 8192 } }, { id: "adapter" }, { id: "litellm", max_output_tokens: 4096 }),
+      () =>
+        listing(
+          { id: "llama", meta: { n_ctx: 16_384 } },
+          { id: "added", max_model_len: 4096 },
+          { id: "litellm", max_output_tokens: 2048 },
+        ),
+      () => listing({ id: "llama" }, { id: "litellm" }),
     ]
     return discover(
       () => answers.shift()!(),
@@ -593,12 +604,13 @@ describe("model discovery", () => {
             yield* pause(20)
           }
           expect(history).toHaveLength(2)
-          const { context } = Model.Info.default(providerID, Model.ID.make("any")).limit
-          expect([...shown()].map(([id, model]) => [id, model.limit.context])).toEqual([
-            ["configured", context],
-            ["llama", 8192],
-            ["adapter", context],
-            ["added", 4096],
+          const { context, output } = Model.Info.default(providerID, Model.ID.make("any")).limit
+          expect([...shown()].map(([id, model]) => [id, model.limit.context, model.limit.output])).toEqual([
+            ["configured", context, output],
+            ["llama", 16_384, output],
+            ["adapter", context, output],
+            ["litellm", context, 2048],
+            ["added", 4096, output],
           ])
         }),
     )
