@@ -53,6 +53,6 @@
     "@opencode/plugin": "2.5.1",
     "@types/bun": "1.4.5",
     "effect": "4.1.0",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   }
 }
