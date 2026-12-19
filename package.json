@@ -31,7 +31,7 @@
   "files": [
     "dist"
   ],
-  "packageManager": "bun@1.4.5",
+  "packageManager": "bun@1.5.0",
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json",
@@ -51,7 +51,7 @@
   },
   "devDependencies": {
     "@opencode/plugin": "2.5.1",
-    "@types/bun": "1.4.5",
+    "@types/bun": "1.5.0",
     "effect": "4.1.0",
     "typescript": "7.0.2"
   }
