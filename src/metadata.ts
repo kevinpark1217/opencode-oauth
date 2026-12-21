@@ -8,6 +8,7 @@ import { endpointProblem } from "./url.js"
 const Metadata = Schema.Struct({
   issuer: Schema.NonEmptyString,
   authorization_endpoint: Schema.NonEmptyString,
+  device_authorization_endpoint: Schema.optional(Schema.NonEmptyString),
   token_endpoint: Schema.NonEmptyString,
   code_challenge_methods_supported: Schema.optional(Schema.Array(Schema.String)),
   authorization_response_iss_parameter_supported: Schema.optional(Schema.Boolean),
@@ -17,6 +18,7 @@ const Metadata = Schema.Struct({
 
 export interface Server {
   readonly authorizationEndpoint: string
+  readonly deviceAuthorizationEndpoint?: string
   readonly tokenEndpoint: string
   // Known only from an issuer's metadata; then authorization responses are checked against it.
   readonly issuer?: {
@@ -105,11 +107,20 @@ function serverMetadata(issuer: string): Effect.Effect<Server, MetadataFailure> 
       const problem = endpointProblem(value, location)
       if (problem !== undefined) return yield* Effect.fail<MetadataFailure>({ reason: "endpoint", name, problem })
     }
+    // Optional, so a server that offers no device authorization grant still passes.
+    const deviceEndpoint = metadata.device_authorization_endpoint
+    if (deviceEndpoint !== undefined) {
+      const problem = endpointProblem(deviceEndpoint, location)
+      if (problem !== undefined) {
+        return yield* Effect.fail<MetadataFailure>({ reason: "endpoint", name: "device_authorization_endpoint", problem })
+      }
+    }
     // RFC 8414 section 2: an omitted list means no PKCE, but a configured issuer is given the benefit of the doubt.
     const methods = metadata.code_challenge_methods_supported
     if (methods !== undefined && !methods.includes("S256")) return yield* Effect.fail<MetadataFailure>({ reason: "no S256" })
     return {
       authorizationEndpoint: metadata.authorization_endpoint,
+      ...(deviceEndpoint !== undefined ? { deviceAuthorizationEndpoint: deviceEndpoint } : {}),
       tokenEndpoint: metadata.token_endpoint,
       issuer: {
         id: issuer,

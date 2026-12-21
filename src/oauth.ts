@@ -6,9 +6,9 @@ import type {
 import { Deferred, Effect, Option, Schema, SchemaTransformation, type Scope } from "effect"
 import { createServer, type ServerResponse } from "node:http"
 import { failedField, quotable, toError } from "./errors.js"
-import { deadline, explain, fetchJSON } from "./fetch.js"
+import { deadline, explain, fetchJSON, type Failure } from "./fetch.js"
 import { discover, type PluginContext, storeBinding, type Target } from "./discovery.js"
-import { type MetadataCache, metadataCache } from "./metadata.js"
+import { type MetadataCache, metadataCache, type Server } from "./metadata.js"
 import type { Options } from "./options.js"
 import { endpointProblem, issuerProblem, resourceProblem } from "./url.js"
 
@@ -25,6 +25,18 @@ const TokenResponse = Schema.Struct({
   token_type: Schema.NonEmptyString,
   expires_in: Schema.Union([Schema.Finite, DigitsAsNumber]).check(Schema.isGreaterThan(0)),
   refresh_token: Schema.optional(Schema.NullOr(Schema.NonEmptyString)),
+})
+
+// RFC 8628 section 3.2: the device authorization response. expires_in bounds the
+// device_code and user_code; interval is the minimum polling period, absent when
+// the server wants the default (5 seconds, RFC 8628 section 3.5).
+const DeviceAuthorizationResponse = Schema.Struct({
+  device_code: Schema.NonEmptyString,
+  user_code: Schema.NonEmptyString,
+  verification_uri: Schema.NonEmptyString,
+  verification_uri_complete: Schema.optional(Schema.NonEmptyString),
+  expires_in: Schema.Union([Schema.Finite, DigitsAsNumber]).check(Schema.isGreaterThan(0)),
+  interval: Schema.optional(Schema.Union([Schema.Finite, DigitsAsNumber]).check(Schema.isGreaterThan(0))),
 })
 
 const methodID = Integration.MethodID.make("oauth")
@@ -51,12 +63,26 @@ interface Client {
 
 // From the options, or with none of the server's options set, from the API.
 function signInTarget(host: PluginContext, options: Options, servers: MetadataCache): Effect.Effect<Target, Error> {
-  const { issuer, authorizationEndpoint, tokenEndpoint, resource, scope } = options
+  const { issuer, authorizationEndpoint, deviceAuthorizationEndpoint, tokenEndpoint, resource, scope } = options
   if (issuer !== undefined) return servers.get(issuer).pipe(Effect.map((server) => ({ server, resource, scope })))
   if (authorizationEndpoint !== undefined && tokenEndpoint !== undefined) {
-    return Effect.succeed({ server: { authorizationEndpoint, tokenEndpoint }, resource, scope })
+    return Effect.succeed({
+      server: {
+        authorizationEndpoint,
+        ...(deviceAuthorizationEndpoint !== undefined ? { deviceAuthorizationEndpoint } : {}),
+        tokenEndpoint,
+      },
+      resource,
+      scope,
+    })
   }
-  return discover(host, options, servers)
+  // A configured device endpoint takes the place of one the metadata publishes,
+  // so a server that publishes none can still be signed in with the device grant.
+  return discover(host, options, servers).pipe(
+    Effect.map((target) =>
+      deviceAuthorizationEndpoint === undefined ? target : { ...target, server: { ...target.server, deviceAuthorizationEndpoint } },
+    ),
+  )
 }
 
 // Renewal goes only to the server that issued a credential (RFC 6749 section
@@ -73,6 +99,11 @@ type IssuedBy = typeof IssuedBy.Type
 const issuedBy = ({ issuer, tokenEndpoint, resource }: IssuedBy): IssuedBy => ({
   ...(issuer !== undefined ? { issuer } : { tokenEndpoint }),
   ...(resource !== undefined ? { resource } : {}),
+})
+
+// The credential's record of the server that issued it, as both sign-in flows write it.
+const issuedRecord = (server: Server, resource: string | undefined) => ({
+  [recordKey]: issuedBy({ issuer: server.issuer?.id, tokenEndpoint: server.tokenEndpoint, resource }),
 })
 
 // The one server a record names, if it passes the checks a configured one gets.
@@ -144,16 +175,10 @@ function acceptTokenResponse(body: unknown) {
   })
 }
 
-// A refresh may omit refresh_token, which keeps the old one (RFC 6749 section 6).
-function requestToken(
-  client: Client,
-  tokenEndpoint: string,
-  grant: Record<string, string>,
-  metadata: Credential.OAuth["metadata"],
-  previousRefresh?: string,
-) {
+// The server's token response becomes a credential: the access token, the
+// refresh token (kept when the server returns none, RFC 6749 section 6), and the expiry.
+function makeCredential(tokens: typeof TokenResponse.Type, metadata: Credential.OAuth["metadata"], previousRefresh?: string) {
   return Effect.gen(function* () {
-    const tokens = yield* postTokenRequest(client, tokenEndpoint, grant).pipe(Effect.flatMap(acceptTokenResponse))
     const refresh = tokens.refresh_token ?? previousRefresh
     if (refresh === undefined) {
       return yield* Effect.fail(
@@ -172,6 +197,20 @@ function requestToken(
       ...(metadata !== undefined ? { metadata } : {}),
     })
   })
+}
+
+// A refresh may omit refresh_token, which keeps the old one (RFC 6749 section 6).
+function requestToken(
+  client: Client,
+  tokenEndpoint: string,
+  grant: Record<string, string>,
+  metadata: Credential.OAuth["metadata"],
+  previousRefresh?: string,
+) {
+  return postTokenRequest(client, tokenEndpoint, grant).pipe(
+    Effect.flatMap(acceptTokenResponse),
+    Effect.flatMap((tokens) => makeCredential(tokens, metadata, previousRefresh)),
+  )
 }
 
 // OpenCode gives a renewal 30 seconds, but this one can take longer (metadata,
@@ -349,7 +388,7 @@ function authorize(
           { clientID: options.clientID, resource },
           authServer.tokenEndpoint,
           { grant_type: "authorization_code", code, redirect_uri: redirect, code_verifier: verifier },
-          { [recordKey]: issuedBy({ issuer, tokenEndpoint: authServer.tokenEndpoint, resource }) },
+          issuedRecord(authServer, resource),
         ).pipe(
           // The provider is bound to the issuer it signed in with, or to none.
           Effect.tap(() => storeBinding(host, options.provider, issuer)),
@@ -362,12 +401,193 @@ function authorize(
   })
 }
 
+// The device authorization grant (RFC 8628): the user signs in on any device and
+// enters a short code, so the browser never needs to reach this machine (the
+// loopback redirect's blocker). The client polls the token endpoint for the code.
+function requestDeviceAuthorization(
+  clientID: string,
+  authorizationParams: Record<string, string> | undefined,
+  scope: string | undefined,
+  resource: string | undefined,
+  endpoint: string,
+) {
+  // The extra parameters for the authorization request, as the loopback flow sends them;
+  // the grant's own parameters below take their place, which authorizationParams can't set.
+  const body = new URLSearchParams(authorizationParams ?? {})
+  body.set("client_id", clientID)
+  if (scope !== undefined) body.set("scope", scope)
+  // RFC 8707: sent with the sign-in and every token request, as the loopback flow does.
+  if (resource !== undefined) body.set("resource", resource)
+  const headers = { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" }
+  return Effect.gen(function* () {
+    const result = yield* fetchJSON(endpoint, { method: "POST", headers, body }, deadline(tokenRequestTimeoutMs)).pipe(
+      Effect.mapError((failure) => {
+        const code = failure.reason === "status" ? failure.error : undefined
+        return new Error(`device endpoint ${explain(failure)}${quotable(code) ? `: "${code}"` : ""}`)
+      }),
+    )
+    return yield* Schema.decodeUnknownEffect(DeviceAuthorizationResponse)(result).pipe(
+      Effect.mapError((error) => {
+        const field = failedField(error.issue, Object.keys(DeviceAuthorizationResponse.fields))
+        return new Error(
+          field === undefined
+            ? "device endpoint returned no valid device authorization response"
+            : `device endpoint's response has no valid ${field}`,
+        )
+      }),
+    )
+  })
+}
+
+// One outcome of polling the token endpoint for a device code (RFC 8628 section 3.5).
+// The device_code is confidential: it crosses to the token endpoint only, and never
+// appears in an error or a log.
+type DevicePollResult =
+  | { readonly kind: "tokens"; readonly body: unknown }
+  | { readonly kind: "pending" }
+  | { readonly kind: "slow_down" }
+  | { readonly kind: "expired" }
+  | { readonly kind: "error"; readonly code: string | undefined }
+  | { readonly kind: "retry"; readonly failure: Failure }
+
+function deviceTokenRequest(client: Client, tokenEndpoint: string, deviceCode: string): Effect.Effect<DevicePollResult> {
+  const body = new URLSearchParams({
+    grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+    device_code: deviceCode,
+    client_id: client.clientID,
+  })
+  if (client.resource !== undefined) body.set("resource", client.resource)
+  const headers = { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" }
+  return fetchJSON(tokenEndpoint, { method: "POST", headers, body }, deadline(tokenRequestTimeoutMs)).pipe(
+    // A 2xx without an access token is a broken response, not a status to act on.
+    Effect.map((result): DevicePollResult =>
+      result !== null && typeof result === "object" && "access_token" in (result as object)
+        ? { kind: "tokens", body: result }
+        : { kind: "error", code: undefined },
+    ),
+    // A status carrying one of the device grant's error codes is how the server
+    // steers the polling, not a failure: authorization_pending and slow_down say
+    // how to keep going, expired_token and the rest end it. A status without an
+    // error code, such as a bare 503, says nothing the client can act on, so it
+    // counts as a transport miss: back off, and give up on the fault if it persists.
+    Effect.catch((failure): Effect.Effect<DevicePollResult> => {
+      if (failure.reason === "status" && failure.error !== undefined) {
+        switch (failure.error) {
+          case "authorization_pending":
+            return Effect.succeed({ kind: "pending" })
+          case "slow_down":
+            return Effect.succeed({ kind: "slow_down" })
+          case "expired_token":
+            return Effect.succeed({ kind: "expired" })
+          default:
+            return Effect.succeed({ kind: "error", code: failure.error })
+        }
+      }
+      // A transport failure, such as a brief network blip: back off and try again.
+      return Effect.succeed({ kind: "retry", failure })
+    }),
+  )
+}
+
+// Five consecutive misses: the endpoint is broken, and waiting out the code's
+// lifetime to report it as expired would hide the fault.
+const missedAnswers = 5
+
+// Polls for the device code until it is authorized, the code expires, or the
+// attempt is interrupted. slow_down lengthens the wait; an endpoint that stops
+// answering is backed off, and given up on with its fault named
+// (RFC 8628 section 3.5).
+function pollDevice(client: Client, tokenEndpoint: string, deviceCode: string, waitSeconds: number, expiresAt: number) {
+  return Effect.gen(function* () {
+    let interval = waitSeconds
+    let wait = waitSeconds
+    let misses = 0
+    const expired = new Error("the device code expired before you finished signing in; sign in again")
+    while (true) {
+      const result = yield* deviceTokenRequest(client, tokenEndpoint, deviceCode)
+      if (result.kind === "tokens") return result.body
+      if (result.kind === "expired") return yield* Effect.fail(expired)
+      if (result.kind === "error") {
+        const code = result.code
+        return yield* Effect.fail(
+          new Error(
+            code === undefined
+              ? "token endpoint's response has no access token"
+              : quotable(code)
+                ? `token endpoint answered with error "${code}"`
+                : "token endpoint answered with an error",
+          ),
+        )
+      }
+      if (result.kind === "retry") {
+        misses += 1
+        if (misses === missedAnswers) return yield* Effect.fail(new Error(`token endpoint ${explain(result.failure)}`))
+        // Reduce the polling frequency, as the section requires on a missed answer.
+        wait *= 2
+      } else {
+        misses = 0
+        if (result.kind === "slow_down") interval += 5
+        wait = interval
+      }
+      yield* Effect.sleep(wait * 1000)
+      if (Date.now() >= expiresAt) return yield* Effect.fail(expired)
+    }
+  })
+}
+
+function device(
+  host: PluginContext,
+  options: Options,
+  { server: authServer, resource, scope }: Target,
+): Effect.Effect<IntegrationOAuthAuthorization, Error, Scope.Scope> {
+  return Effect.gen(function* () {
+    const endpoint = authServer.deviceAuthorizationEndpoint
+    if (endpoint === undefined) {
+      return yield* Effect.fail(
+        new Error(
+          options.issuer !== undefined
+            ? "the authorization server doesn't offer the device authorization grant; sign in where the browser can reach OpenCode, or use an issuer that does"
+            : "the device authorization grant needs a device endpoint; set deviceAuthorizationEndpoint, or issuer for a server that publishes it",
+        ),
+      )
+    }
+    const authorization = yield* requestDeviceAuthorization(options.clientID, options.authorizationParams, scope, resource, endpoint)
+    const wait = authorization.interval ?? 5
+    const expiresAt = Date.now() + authorization.expires_in * 1000
+    return {
+      mode: "auto",
+      url: authorization.verification_uri_complete ?? authorization.verification_uri,
+      instructions: `Sign in at the URL and enter the code ${authorization.user_code}.`,
+      expiresAt,
+      callback: Effect.gen(function* () {
+        const tokens = yield* pollDevice(
+          { clientID: options.clientID, resource },
+          authServer.tokenEndpoint,
+          authorization.device_code,
+          wait,
+          expiresAt,
+        ).pipe(Effect.flatMap(acceptTokenResponse))
+        const issuer = authServer.issuer?.id
+        return yield* makeCredential(tokens, issuedRecord(authServer, resource)).pipe(
+          // The provider is bound to the issuer it signed in with, or to none.
+          Effect.tap(() => storeBinding(host, options.provider, issuer)),
+        )
+      }),
+    }
+  })
+}
+
 export function registration(host: PluginContext, options: Options): IntegrationOAuthMethodRegistration {
   const servers = metadataCache()
   return {
     integrationID: options.provider,
     method: { id: methodID, type: "oauth", label: "Sign in" },
-    authorize: () => signInTarget(host, options, servers).pipe(Effect.flatMap((target) => authorize(host, options, target))),
+    authorize: () =>
+      signInTarget(host, options, servers).pipe(
+        Effect.flatMap((target) =>
+          options.grant === "device_code" ? device(host, options, target) : authorize(host, options, target),
+        ),
+      ),
     refresh: (current) => refreshToken(options, servers, current),
   }
 }
