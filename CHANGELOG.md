@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/kevinpark1217/opencode-oauth/compare/v0.9.0...v0.9.1) (2026-12-30)
+
+
+### Documentation
+
+* mark the plugin retired and show the move to OpenCode's sign-in ([#92](https://github.com/kevinpark1217/opencode-oauth/issues/92)) ([9d87db6](https://github.com/kevinpark1217/opencode-oauth/commit/9d87db6cac92ff6071f9fbdb7099cdad8fcdfe20))
+
 ## [0.9.0](https://github.com/kevinpark1217/opencode-oauth/compare/v0.8.0...v0.9.0) (2026-12-12)
 
 
