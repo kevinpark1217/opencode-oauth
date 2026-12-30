@@ -1,7 +1,5 @@
 # Security policy
 
-This plugin handles OAuth tokens, so please report a vulnerability privately:
-use **Report a vulnerability** on the repository's Security tab (GitHub private
-vulnerability reporting). Do not open a public issue for it.
-
-Fixes go into the latest release only.
+opencode-oauth is retired. No fixes are released for it, security fixes included.
+OpenCode 2.6.0 and later has sign-in with an identity provider built in: see
+[company sign-in](https://opencode.ai/docs/enterprise#company-sign-in).
