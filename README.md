@@ -2,6 +2,64 @@
 
 # opencode-oauth
 
+> [!IMPORTANT]
+> **This plugin is retired.** OpenCode 2.6.0 and later signs in to your identity
+> provider itself: see [company sign-in](https://opencode.ai/docs/enterprise#company-sign-in).
+> This repository is archived, so the plugin gets no more fixes, security fixes
+> included, and nothing tests it against new OpenCode releases.
+
+## Moving to OpenCode's sign-in
+
+Remove the plugin's entry from `plugins`, and describe the sign-in under
+`identities` instead. The redirect is the same `http://127.0.0.1:<port>/callback`,
+so the client you registered for the plugin keeps working.
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "identities": {
+    "my-idp": {
+      "type": "oidc",
+      "name": "My identity provider",
+      "issuer": "https://auth.example.com", // the plugin's issuer
+      "client_id": "opencode", // the plugin's clientID
+      "scope": "openid offline_access", // the plugin's scope
+      // "callback_port": 51121, // the plugin's port, if you set one
+    },
+  },
+  "providers": {
+    "my-llm": {
+      "name": "My LLM",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "https://llm.example.com/v1" },
+      "identity": "my-idp", // signs this provider in with the identity
+      "discovery": { "format": "openai" }, // adds the models /models lists, by ID
+    },
+  },
+}
+```
+
+Then sign in with `/connect`. The plugin also read each model's context size,
+output limit and image input from `/models`; OpenCode's `openai` format reads
+the IDs, so set those under the provider's `models` where they matter.
+
+When the plugin was retired, at OpenCode 2.7.0, OpenCode's sign-in had no
+equivalent for these options:
+
+- `authorizationEndpoint` and `tokenEndpoint`. It reads the endpoints from the
+  metadata the issuer publishes.
+- `resource` and `authorizationParams`.
+- Leaving `issuer` out, to find the server from the API.
+- `searchURL`. Remove `websearch` from your config if it names this provider. A
+  remote MCP server that names the identity can offer search as a tool instead.
+
+For a sign-in it can't do, an identity of type `command` runs a program that
+prints a token.
+
+The rest of this page describes the plugin as it was.
+
+## About the plugin
+
 An [OpenCode](https://opencode.ai) plugin that signs in to an OpenAI-compatible
 model provider with OAuth 2.0, for a provider whose API sits behind your own
 identity provider, and adds the models it lists. It can also add web search
@@ -237,8 +295,6 @@ The SearXNG instance must allow JSON output (`json` in `search.formats` in its
   token type or a metadata issuer, always quoted after where it came from; never
   a response body or the token endpoint's error description, which may echo the
   code or refresh token.
-
-Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes.
 
 ## Development
 
